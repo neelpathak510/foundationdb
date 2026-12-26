@@ -620,6 +620,21 @@ TEST_CASE("/flow/genericactors/WaitForAllReady") {
 	co_await waitForAllReady<int>(results);
 }
 
+namespace {
+struct CopyCountedItem {
+	static inline int copies = 0;
+
+	CopyCountedItem() = default;
+	CopyCountedItem(CopyCountedItem const&) { ++copies; }
+	CopyCountedItem(CopyCountedItem&&) noexcept = default;
+	CopyCountedItem& operator=(CopyCountedItem const&) {
+		++copies;
+		return *this;
+	}
+	CopyCountedItem& operator=(CopyCountedItem&&) noexcept = default;
+};
+} // namespace
+
 TEST_CASE("/flow/genericactors/Timeout") {
 	int readyValue = co_await timeout<int>(Future<int>(7), 0.0, -1);
 	ASSERT_EQ(readyValue, 7);
@@ -636,6 +651,63 @@ TEST_CASE("/flow/genericactors/Timeout") {
 
 	int errorCode = co_await getErrorCode(timeoutError<int>(Future<int>(Never()), 0.0));
 	ASSERT_EQ(errorCode, error_code_timed_out);
+}
+
+TEST_CASE("/flow/genericactors/TimeoutDoesNotCopyPayloadTwice") {
+	constexpr int n = 128;
+
+	{
+		Promise<std::vector<CopyCountedItem>> pending;
+		Future<std::vector<CopyCountedItem>> shared = pending.getFuture();
+		Future<Optional<std::vector<CopyCountedItem>>> result = timeout(shared, 10.0);
+
+		CopyCountedItem::copies = 0;
+		pending.send(std::vector<CopyCountedItem>(n));
+
+		ASSERT(result.isReady());
+		ASSERT(result.get().present());
+		ASSERT_EQ(result.get().get().size(), static_cast<size_t>(n));
+		ASSERT_EQ(CopyCountedItem::copies, n);
+		ASSERT_EQ(shared.get().size(), static_cast<size_t>(n));
+	}
+
+	{
+		Promise<std::vector<CopyCountedItem>> pending;
+		Future<std::vector<CopyCountedItem>> result = timeoutError(pending.getFuture(), 10.0);
+
+		CopyCountedItem::copies = 0;
+		pending.send(std::vector<CopyCountedItem>(n));
+
+		ASSERT(result.isReady());
+		ASSERT_EQ(result.get().size(), static_cast<size_t>(n));
+		ASSERT_EQ(CopyCountedItem::copies, n);
+	}
+
+	{
+		Promise<std::vector<CopyCountedItem>> pending;
+		Future<std::vector<CopyCountedItem>> result =
+		    timeout(pending.getFuture(), 10.0, std::vector<CopyCountedItem>{});
+
+		CopyCountedItem::copies = 0;
+		pending.send(std::vector<CopyCountedItem>(n));
+
+		ASSERT(result.isReady());
+		ASSERT_EQ(result.get().size(), static_cast<size_t>(n));
+		ASSERT_EQ(CopyCountedItem::copies, n);
+	}
+
+	{
+		Future<std::vector<CopyCountedItem>> ready{ std::vector<CopyCountedItem>(n) };
+		CopyCountedItem::copies = 0;
+		Future<Optional<std::vector<CopyCountedItem>>> result = timeout(ready, 10.0);
+		ASSERT(result.isReady());
+		ASSERT(result.get().present());
+		ASSERT_EQ(result.get().get().size(), static_cast<size_t>(n));
+		ASSERT_EQ(CopyCountedItem::copies, n);
+		ASSERT_EQ(ready.get().size(), static_cast<size_t>(n));
+	}
+
+	return Void();
 }
 
 TEST_CASE("/flow/genericactors/Delayed") {

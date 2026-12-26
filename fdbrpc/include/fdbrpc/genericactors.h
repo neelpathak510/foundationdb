@@ -420,13 +420,21 @@ Future<T> sendCanceler(ReplyPromise<T> reply, ReliablePacket* send, Endpoint end
 					co_await Future<Void>(Never());
 				}
 			}
-			auto res = co_await race(reply.getFuture(), IFailureMonitor::failureMonitor().onStateChanged(endpoint));
-			if (res.index() == 0) {
-				T t = std::get<0>(std::move(res));
-
+			Future<T> replyFuture = reply.getFuture();
+			Future<Void> stateChanged = IFailureMonitor::failureMonitor().onStateChanged(endpoint);
+			Optional<T> replyValue;
+			bool gotReply = false;
+			co_await Choose()
+			    .When(replyFuture, [&](T const& value) {
+				    replyValue = value;
+				    gotReply = true;
+			    })
+			    .When(stateChanged, [](Void const&) {})
+			    .run();
+			if (gotReply) {
 				FlowTransport::transport().cancelReliable(send);
 				didCancelReliable = true;
-				co_return t;
+				co_return std::move(replyValue).get();
 			}
 		}
 	} catch (Error& e) {
