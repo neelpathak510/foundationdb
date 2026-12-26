@@ -697,7 +697,7 @@ TEST_CASE("/flow/genericactors/TimeoutDoesNotCopyPayloadTwice") {
 	}
 
 	{
-		Future<std::vector<CopyCountedItem>> ready(std::vector<CopyCountedItem>(n));
+		Future<std::vector<CopyCountedItem>> ready{ std::vector<CopyCountedItem>(n) };
 		CopyCountedItem::copies = 0;
 		Future<Optional<std::vector<CopyCountedItem>>> result = timeout(ready, 10.0);
 		ASSERT(result.isReady());

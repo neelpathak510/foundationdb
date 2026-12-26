@@ -224,8 +224,7 @@ Future<T> timeout(Future<T> what,
                   T timedoutValue,
                   TaskPriority taskID = TaskPriority::DefaultDelay,
                   ExplicitVoid = {}) {
-	Future<Void> end = delay(time, taskID);
-	co_return co_await timeoutChoose(std::move(what), std::move(end), std::move(timedoutValue));
+	return timeoutChoose(std::move(what), delay(time, taskID), std::move(timedoutValue));
 }
 
 template <class T>
@@ -233,17 +232,33 @@ Future<Optional<T>> timeout(Future<T> what,
                             double time,
                             TaskPriority taskID = TaskPriority::DefaultDelay,
                             ExplicitVoid = {}) {
+	// Keep the inputs in locals so Choose can copy the winning payload once from
+	// the original Future. Awaiting race() would materialize the variant through
+	// the Future awaiter's const T& and copy that payload a second time.
+	Future<T> pending(std::move(what));
 	Future<Void> end = delay(time, taskID);
-	// race() returns a uniquely owned Future. The ordinary Future awaiter yields
-	// const T&, so `auto res = co_await race(...)` would copy the winning payload
-	// a second time. Keep the race Future alive and take() the variant instead.
-	auto raced = race(std::move(what), std::move(end));
-	co_await raced;
-	auto res = std::move(raced).take();
-	if (res.index() == 0) {
-		co_return std::get<0>(std::move(res));
+	if constexpr (std::is_same_v<T, Void>) {
+		bool timedOut = false;
+		co_await Choose()
+		    .When(pending, [](Void const&) {})
+		    .When(end, [&](Void const&) { timedOut = true; })
+		    .run();
+		if (timedOut) {
+			co_return Optional<Void>();
+		}
+		co_return Optional<Void>(Void());
+	} else {
+		Optional<T> result;
+		bool timedOut = false;
+		co_await Choose()
+		    .When(pending, [&](T const& value) { result = value; })
+		    .When(end, [&](Void const&) { timedOut = true; })
+		    .run();
+		if (timedOut) {
+			co_return Optional<T>();
+		}
+		co_return std::move(result);
 	}
-	co_return Optional<T>();
 }
 
 template <class T>
@@ -251,14 +266,30 @@ Future<T> timeoutError(Future<T> what,
                        double time,
                        TaskPriority taskID = TaskPriority::DefaultDelay,
                        ExplicitVoid = {}) {
+	Future<T> pending(std::move(what));
 	Future<Void> end = delay(time, taskID);
-	auto raced = race(std::move(what), std::move(end));
-	co_await raced;
-	auto res = std::move(raced).take();
-	if (res.index() == 0) {
-		co_return std::get<0>(std::move(res));
+	if constexpr (std::is_same_v<T, Void>) {
+		bool timedOut = false;
+		co_await Choose()
+		    .When(pending, [](Void const&) {})
+		    .When(end, [&](Void const&) { timedOut = true; })
+		    .run();
+		if (timedOut) {
+			throw timed_out();
+		}
+		co_return Void();
+	} else {
+		Optional<T> result;
+		bool timedOut = false;
+		co_await Choose()
+		    .When(pending, [&](T const& value) { result = value; })
+		    .When(end, [&](Void const&) { timedOut = true; })
+		    .run();
+		if (timedOut) {
+			throw timed_out();
+		}
+		co_return std::move(result).get();
 	}
-	throw timed_out();
 }
 
 template <class T>
@@ -271,9 +302,7 @@ AsyncResult<T> timeoutError(AsyncResult<T> what,
 	} else if (what.isError()) {
 		throw what.getError();
 	}
-	auto raced = race(std::move(what), delay(time, taskID));
-	co_await raced;
-	auto res = std::move(raced).take();
+	auto res = co_await race(std::move(what), delay(time, taskID));
 	if (res.index() == 0) {
 		co_return std::get<0>(std::move(res));
 	} else {
