@@ -987,6 +987,17 @@ public:
 	T const& get() const { return sav->get(); }
 	T getValue() const { return get(); }
 
+	// Move the stored payload out of a uniquely owned, successfully completed Future.
+	// Shared Future semantics are unchanged for get() and ordinary co_await, which
+	// continue to copy. take() is only valid when this is the last Future reference
+	// and no Promise remains that could observe the value later.
+	T take() && {
+		ASSERT(canGet());
+		ASSERT(sav->getPromiseReferenceCount() == 0);
+		ASSERT(sav->getFutureReferenceCount() == 1);
+		return std::move(sav->value());
+	}
+
 	bool isValid() const { return sav != nullptr; }
 	bool isReady() const { return sav->isSet(); }
 	bool isError() const { return sav->isError(); }

@@ -420,7 +420,9 @@ Future<T> sendCanceler(ReplyPromise<T> reply, ReliablePacket* send, Endpoint end
 					co_await Future<Void>(Never());
 				}
 			}
-			auto res = co_await race(reply.getFuture(), IFailureMonitor::failureMonitor().onStateChanged(endpoint));
+			auto raced = race(reply.getFuture(), IFailureMonitor::failureMonitor().onStateChanged(endpoint));
+			co_await raced;
+			auto res = std::move(raced).take();
 			if (res.index() == 0) {
 				T t = std::get<0>(std::move(res));
 

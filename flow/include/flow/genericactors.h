@@ -234,7 +234,12 @@ Future<Optional<T>> timeout(Future<T> what,
                             TaskPriority taskID = TaskPriority::DefaultDelay,
                             ExplicitVoid = {}) {
 	Future<Void> end = delay(time, taskID);
-	auto res = co_await race(std::move(what), std::move(end));
+	// race() returns a uniquely owned Future. The ordinary Future awaiter yields
+	// const T&, so `auto res = co_await race(...)` would copy the winning payload
+	// a second time. Keep the race Future alive and take() the variant instead.
+	auto raced = race(std::move(what), std::move(end));
+	co_await raced;
+	auto res = std::move(raced).take();
 	if (res.index() == 0) {
 		co_return std::get<0>(std::move(res));
 	}
@@ -247,7 +252,9 @@ Future<T> timeoutError(Future<T> what,
                        TaskPriority taskID = TaskPriority::DefaultDelay,
                        ExplicitVoid = {}) {
 	Future<Void> end = delay(time, taskID);
-	auto res = co_await race(std::move(what), std::move(end));
+	auto raced = race(std::move(what), std::move(end));
+	co_await raced;
+	auto res = std::move(raced).take();
 	if (res.index() == 0) {
 		co_return std::get<0>(std::move(res));
 	}
@@ -264,7 +271,9 @@ AsyncResult<T> timeoutError(AsyncResult<T> what,
 	} else if (what.isError()) {
 		throw what.getError();
 	}
-	auto res = co_await race(std::move(what), delay(time, taskID));
+	auto raced = race(std::move(what), delay(time, taskID));
+	co_await raced;
+	auto res = std::move(raced).take();
 	if (res.index() == 0) {
 		co_return std::get<0>(std::move(res));
 	} else {
