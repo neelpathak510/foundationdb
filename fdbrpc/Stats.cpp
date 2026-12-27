@@ -36,6 +36,28 @@ Counter::Counter(std::string const& name, CounterCollection& collection, bool sk
 	collection.addCounter(this);
 }
 
+Counter::~Counter() {
+	// Counters that share a collection name and id share one metric. Remove the map
+	// entry only when this Counter is the last remaining user.
+	TDMetricCollection* collection = TDMetricCollection::getTDMetrics();
+	if (collection == nullptr || !metric.ref) {
+		return;
+	}
+	Standalone<MetricNameRef> const metricName = metric.ref->metricName;
+	if (metricName.name.empty()) {
+		return;
+	}
+	auto it = collection->metricMap.find(metricName);
+	if (it == collection->metricMap.end() || it->value.getPtr() != metric.ref.getPtr()) {
+		return;
+	}
+	Reference<Int64Metric> held = metric.ref;
+	metric.ref.clear();
+	if (held->debugGetReferenceCount() == 2) {
+		collection->metricMap.erase(metricName);
+	}
+}
+
 void Counter::operator+=(Value delta) {
 	if (!delta)
 		return; //< Otherwise last_event will be reset
@@ -327,4 +349,35 @@ TEST_CASE("/fdbrpc/Stats/traceCounters/writesEventBeforeWaiting") {
 	ASSERT(latest.size() > 0);
 	std::string count;
 	ASSERT(latest.tryGetValue("Count", count));
+}
+
+TEST_CASE("/fdbrpc/Stats/counterDestructionUnregistersMetrics") {
+	TDMetricCollection* collection = TDMetricCollection::getTDMetrics();
+	// Native unit-test networks construct Net2 with metrics disabled.
+	if (collection == nullptr) {
+		co_return;
+	}
+	int const before = collection->metricMap.size();
+
+	for (int i = 0; i < 25; ++i) {
+		CounterCollection cc("CounterMetricLeakTest", deterministicRandom()->randomUniqueID().toString());
+		Counter counter("Count", cc);
+		ASSERT(collection->metricMap.size() == before + 1);
+	}
+	ASSERT(collection->metricMap.size() == before);
+
+	{
+		CounterCollection first("SharedCounterMetricTest", "shared");
+		Counter firstCounter("Count", first);
+		ASSERT(collection->metricMap.size() == before + 1);
+		{
+			CounterCollection second("SharedCounterMetricTest", "shared");
+			Counter secondCounter("Count", second);
+			ASSERT(collection->metricMap.size() == before + 1);
+		}
+		ASSERT(collection->metricMap.size() == before + 1);
+	}
+	ASSERT(collection->metricMap.size() == before);
+
+	co_return;
 }

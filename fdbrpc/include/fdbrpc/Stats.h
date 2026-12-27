@@ -117,6 +117,7 @@ public:
 	using Value = int64_t;
 
 	Counter(std::string const& name, CounterCollection& collection, bool skipTraceOnSilentInterval = false);
+	~Counter();
 
 	void operator+=(Value delta);
 	void operator++() { *this += 1; }
