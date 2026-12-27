@@ -45,6 +45,7 @@
 #include "fdbclient/TaskBucket.h"
 #include "FileBackupAgentFileFormat.h"
 #include "flow/network.h"
+#include "flow/TDMetric.h"
 #include "flow/Trace.h"
 #include "flow/UnitTest.h"
 #include "flow/Util.h"
@@ -9849,4 +9850,21 @@ TEST_CASE("/backup/restore/bulkLoadRestoreRefusal") {
 	ASSERT(refusal(disjoint, Key(), Key(), full, noKey, bulkload).starts_with("--mode bulkload"));
 
 	return Void();
+}
+
+TEST_CASE("/backup/FileBackupAgent/destroyedAgentUnregistersTaskBucketMetrics") {
+	TDMetricCollection* collection = TDMetricCollection::getTDMetrics();
+	// Native unit-test networks construct Net2 with metrics disabled.
+	if (collection == nullptr) {
+		co_return;
+	}
+	int const before = collection->metricMap.size();
+
+	for (int i = 0; i < 25; ++i) {
+		FileBackupAgent agent;
+		ASSERT(collection->metricMap.size() == before + 5);
+	}
+	ASSERT(collection->metricMap.size() == before);
+
+	co_return;
 }
