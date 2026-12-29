@@ -872,6 +872,10 @@ Future<bool> allTrue(std::vector<Future<bool>> all);
 Future<Void> anyTrue(std::vector<Reference<AsyncVar<bool>>> input, Reference<AsyncVar<bool>> output);
 Future<Void> cancelOnly(std::vector<Future<Void>> futures);
 Future<Void> timeoutWarningCollector(FutureStream<Void> input, double logDelay, const char* context, UID id);
+// Returns true once `required` inputs are true, or false once enough inputs are
+// false that `required` true votes are impossible. The first error from an input
+// still needed to decide the quorum is propagated. `required` must be in
+// [1, futures.size()].
 Future<bool> quorumEqualsTrue(std::vector<Future<bool>> futures, int required);
 
 template <class T>

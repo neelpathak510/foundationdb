@@ -84,18 +84,153 @@ Future<Void> waitForMost(std::vector<Future<ErrorOr<Void>>> futures,
 	co_await (delay((now() - startTime) * waitMultiplierForSlowFutures) || waitForAll(successFutures));
 }
 
-Future<bool> quorumEqualsTrue(std::vector<Future<bool>> futures, int required) {
-	std::vector<Future<Void>> true_futures;
-	std::vector<Future<Void>> false_futures;
-	true_futures.reserve(futures.size());
-	false_futures.reserve(futures.size());
-	for (int i = 0; i < futures.size(); i++) {
-		true_futures.push_back(onEqual(futures[i], true));
-		false_futures.push_back(onEqual(futures[i], false));
+namespace {
+
+// Counts true/false votes directly. The previous implementation created two
+// onEqual observers per input and cancelled the remainder when either quorum
+// finished; with C++ coroutines that cancellation throws actor_cancelled on the
+// success path.
+class QuorumEqualsTrueCallback;
+
+class QuorumEqualsTrueState final : public SAV<bool> {
+public:
+	// SAV is FastAllocated<SAV<bool>>, which requires the allocated size to match SAV<bool>.
+	[[nodiscard]] void* operator new(size_t size) { return countedNew(size); }
+	void operator delete(void* ptr, size_t size) { countedDelete(size, ptr); }
+
+	QuorumEqualsTrueState(std::vector<Future<bool>> futures, int required);
+	void oneVote(bool value);
+	void oneError(Error err);
+	void cancel() override;
+	void destroy() override;
+
+private:
+	void finish(bool value);
+	void fail(Error err);
+	void detachAll();
+
+	int required;
+	int falseRequired;
+	int trueCount{ 0 };
+	int falseCount{ 0 };
+	std::vector<Future<bool>> inputs;
+	std::vector<QuorumEqualsTrueCallback> callbacks;
+};
+
+class QuorumEqualsTrueCallback final : public Callback<bool> {
+public:
+	QuorumEqualsTrueState* head{ nullptr };
+
+	QuorumEqualsTrueCallback() {
+		Callback<bool>::prev = nullptr;
+		Callback<bool>::next = nullptr;
 	}
 
-	auto res = co_await race(quorum(true_futures, required), quorum(false_futures, futures.size() - required + 1));
-	co_return res.index() == 0;
+	void fire(bool const& value) override {
+		detach();
+		head->oneVote(value);
+	}
+	void error(Error err) override {
+		detach();
+		head->oneError(err);
+	}
+	bool isRegistered() const { return Callback<bool>::next != nullptr; }
+	void detach() {
+		if (isRegistered()) {
+			Callback<bool>::remove();
+			Callback<bool>::prev = nullptr;
+			Callback<bool>::next = nullptr;
+		}
+	}
+};
+
+QuorumEqualsTrueState::QuorumEqualsTrueState(std::vector<Future<bool>> futures, int required)
+  : SAV<bool>(1, 1), required(required), falseRequired(0), inputs(std::move(futures)) {
+	int count = static_cast<int>(inputs.size());
+	ASSERT(required >= 0 && required <= count);
+	ASSERT(count - required + 1 >= 0 && count - required + 1 <= count);
+	falseRequired = count - required + 1;
+
+	callbacks.resize(count);
+	for (int i = 0; i < count; ++i) {
+		callbacks[i].head = this;
+		if (inputs[i].isReady()) {
+			if (inputs[i].isError()) {
+				Error err = inputs[i].getError();
+				oneError(err);
+			} else {
+				bool value = inputs[i].get();
+				oneVote(value);
+			}
+			if (!canBeSet()) {
+				return;
+			}
+		} else {
+			Future<bool> f = inputs[i];
+			f.addCallbackAndClear(&callbacks[i]);
+		}
+	}
+}
+
+void QuorumEqualsTrueState::oneVote(bool value) {
+	if (!canBeSet()) {
+		return;
+	}
+	if (value) {
+		++trueCount;
+		if (trueCount >= required) {
+			finish(true);
+		}
+	} else {
+		++falseCount;
+		if (falseCount >= falseRequired) {
+			finish(false);
+		}
+	}
+}
+
+void QuorumEqualsTrueState::oneError(Error err) {
+	if (!canBeSet()) {
+		return;
+	}
+	fail(err);
+}
+
+void QuorumEqualsTrueState::finish(bool value) {
+	detachAll();
+	inputs.clear();
+	sendAndDelPromiseRef(value);
+}
+
+void QuorumEqualsTrueState::fail(Error err) {
+	detachAll();
+	inputs.clear();
+	sendErrorAndDelPromiseRef(err);
+}
+
+void QuorumEqualsTrueState::detachAll() {
+	for (auto& callback : callbacks) {
+		callback.detach();
+	}
+}
+
+void QuorumEqualsTrueState::cancel() {
+	detachAll();
+	inputs.clear();
+	if (canBeSet()) {
+		sendErrorAndDelPromiseRef(actor_cancelled());
+	}
+}
+
+void QuorumEqualsTrueState::destroy() {
+	detachAll();
+	delete this;
+}
+
+} // namespace
+
+Future<bool> quorumEqualsTrue(std::vector<Future<bool>> futures, int required) {
+	return Future<bool>(new QuorumEqualsTrueState(std::move(futures), required));
 }
 
 Future<bool> shortCircuitAny(std::vector<Future<bool>> f) {
@@ -266,6 +401,93 @@ TEST_CASE("/flow/genericactors/DelayedAsyncVarPreservesReentrantInputChange") {
 	ASSERT(output->get());
 
 	publisher.cancel();
+}
+
+TEST_CASE("/flow/genericactors/QuorumEqualsTrue") {
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 3);
+		a.send(true);
+		b.send(true);
+		ASSERT(!result.isReady());
+		c.send(true);
+		ASSERT(result.isReady() && !result.isError() && result.get());
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> fa = a.getFuture();
+		Future<bool> fb = b.getFuture();
+		Future<bool> fc = c.getFuture();
+		Future<bool> result = quorumEqualsTrue({ fa, fb, fc }, 2);
+		a.send(true);
+		b.send(true);
+		ASSERT(result.isReady() && !result.isError() && result.get());
+		ASSERT(!fc.isReady());
+		c.send(true);
+		ASSERT(fc.isReady() && fc.get());
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		a.send(false);
+		ASSERT(!result.isReady());
+		b.send(false);
+		ASSERT(result.isReady() && !result.isError() && !result.get());
+		c.send(true);
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 3);
+		a.send(true);
+		b.send(false);
+		ASSERT(result.isReady() && !result.isError() && !result.get());
+		c.send(true);
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		a.sendError(operation_failed());
+		ASSERT(result.isError() && result.getError().code() == error_code_operation_failed);
+		b.send(true);
+		c.send(true);
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> result = quorumEqualsTrue({ a.getFuture(), b.getFuture(), c.getFuture() }, 2);
+		a.send(true);
+		b.send(true);
+		ASSERT(result.isReady() && result.get());
+		c.sendError(operation_failed());
+		ASSERT(result.get());
+	}
+	{
+		Future<bool> result =
+		    quorumEqualsTrue({ Future<bool>(true), Future<bool>(operation_failed()), Future<bool>(true) }, 2);
+		ASSERT(result.isError() && result.getError().code() == error_code_operation_failed);
+	}
+	{
+		Future<bool> result =
+		    quorumEqualsTrue({ Future<bool>(true), Future<bool>(true), Future<bool>(operation_failed()) }, 2);
+		ASSERT(result.isReady() && !result.isError() && result.get());
+	}
+	{
+		Future<bool> result = quorumEqualsTrue({ Future<bool>(true), Future<bool>(false), Future<bool>(true) }, 2);
+		ASSERT(result.isReady() && !result.isError() && result.get());
+	}
+	{
+		Promise<bool> a, b, c;
+		Future<bool> fa = a.getFuture();
+		Future<bool> fb = b.getFuture();
+		Future<bool> fc = c.getFuture();
+		Future<bool> result = quorumEqualsTrue({ fa, fb, fc }, 2);
+		result.cancel();
+		ASSERT(result.isError() && result.getError().code() == error_code_actor_cancelled);
+		ASSERT(!fa.isReady() && !fb.isReady() && !fc.isReady());
+		a.send(true);
+		b.send(true);
+		c.send(true);
+	}
+	co_return;
 }
 
 TEST_CASE("/flow/genericactors/WaitForMost") {
