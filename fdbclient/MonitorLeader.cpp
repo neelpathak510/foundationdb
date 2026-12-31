@@ -31,6 +31,7 @@
 #include "flow/CoroUtils.h"
 
 #include <compare>
+#include <set>
 
 namespace {
 
@@ -517,17 +518,22 @@ std::string ClientLeaderRegInterface::getAddressString() const {
 Future<Void> monitorNominee(Key key,
                             ClientLeaderRegInterface coord,
                             AsyncTrigger* nomineeChange,
-                            Optional<LeaderInfo>* info) {
+                            Optional<LeaderInfo>* info,
+                            Optional<NetworkAddress>* address) {
 	while (true) {
 		Optional<LeaderInfo> li;
+		NetworkAddress resolved;
 		co_await Future<Void>(Void()); // Make sure we weren't cancelled
 		if (coord.hostname.present()) {
-			li = co_await retryGetReplyFromHostname(
+			std::pair<Optional<LeaderInfo>, NetworkAddress> reply = co_await retryGetReplyAndAddressFromHostname(
 			    GetLeaderRequest(key, info->present() ? info->get().changeID : UID()),
 			    coord.hostname.get(),
 			    WLTOKEN_CLIENTLEADERREG_GETLEADER,
 			    TaskPriority::CoordinationReply);
+			li = reply.first;
+			resolved = reply.second;
 		} else {
+			resolved = coord.getLeader.getEndpoint().getPrimaryAddress();
 			li = co_await retryBrokenPromise(coord.getLeader,
 			                                 GetLeaderRequest(key, info->present() ? info->get().changeID : UID()),
 			                                 TaskPriority::CoordinationReply);
@@ -535,13 +541,16 @@ Future<Void> monitorNominee(Key key,
 
 		co_await Future<Void>(Void()); // Make sure we weren't cancelled
 
+		bool addressChanged = !address->present() || address->get() != resolved;
+		*address = resolved;
+
 		TraceEvent("GetLeaderReply")
 		    .suppressFor(1.0)
 		    .detail("Coordinator", coord.getAddressString())
 		    .detail("Nominee", li.present() ? li.get().changeID : UID())
 		    .detail("ClusterKey", key.printable());
 
-		if (li != *info) {
+		if (li != *info || addressChanged) {
 			*info = li;
 			nomineeChange->trigger();
 
@@ -555,11 +564,28 @@ Future<Void> monitorNominee(Key key,
 // bool represents if the LeaderInfo is a majority answer or not.
 // Group nominees by changeID with the priority bits masked, then return the most common full changeID in the winning
 // group.
-Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<LeaderInfo>>& nominees) {
+Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<LeaderInfo>>& nominees,
+                                                const std::vector<Optional<NetworkAddress>>& coordinatorAddresses) {
+	std::vector<Optional<LeaderInfo>> uniqueNominees = nominees;
+	if (!coordinatorAddresses.empty()) {
+		ASSERT(coordinatorAddresses.size() == nominees.size());
+		uniqueNominees.clear();
+		std::set<NetworkAddress> seen;
+		for (int i = 0; i < nominees.size(); i++) {
+			if (!nominees[i].present()) {
+				continue;
+			}
+			if (coordinatorAddresses[i].present() && !seen.insert(coordinatorAddresses[i].get()).second) {
+				continue;
+			}
+			uniqueNominees.push_back(nominees[i]);
+		}
+	}
+
 	// If any coordinator says that the quorum is forwarded, then it is
-	for (int i = 0; i < nominees.size(); i++)
-		if (nominees[i].present() && nominees[i].get().forward)
-			return std::pair<LeaderInfo, bool>(nominees[i].get(), true);
+	for (int i = 0; i < uniqueNominees.size(); i++)
+		if (uniqueNominees[i].present() && uniqueNominees[i].get().forward)
+			return std::pair<LeaderInfo, bool>(uniqueNominees[i].get(), true);
 
 	struct MaskedNominee {
 		UID maskedChangeID;
@@ -570,12 +596,12 @@ Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<Leade
 	};
 
 	std::vector<MaskedNominee> maskedNominees;
-	maskedNominees.reserve(nominees.size());
-	for (int i = 0; i < nominees.size(); i++) {
-		if (nominees[i].present()) {
-			maskedNominees.push_back({ UID(nominees[i].get().changeID.first() & LeaderInfo::changeIDMask,
-			                               nominees[i].get().changeID.second()),
-			                           nominees[i].get().changeID,
+	maskedNominees.reserve(uniqueNominees.size());
+	for (int i = 0; i < uniqueNominees.size(); i++) {
+		if (uniqueNominees[i].present()) {
+			maskedNominees.push_back({ UID(uniqueNominees[i].get().changeID.first() & LeaderInfo::changeIDMask,
+			                               uniqueNominees[i].get().changeID.second()),
+			                           uniqueNominees[i].get().changeID,
 			                           i });
 		}
 	}
@@ -622,8 +648,10 @@ Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<Leade
 		}
 	}
 
+	// Duplicate hostname resolution can shrink uniqueNominees, but a majority is still a majority of the
+	// configured coordinator set.
 	bool majority = bestCount >= nominees.size() / 2 + 1;
-	return std::pair<LeaderInfo, bool>(nominees[representativeIdx].get(), majority);
+	return std::pair<LeaderInfo, bool>(uniqueNominees[representativeIdx].get(), majority);
 }
 
 TEST_CASE("/fdbclient/MonitorLeader/getLeader/priorityVariants") {
@@ -682,6 +710,31 @@ TEST_CASE("/fdbclient/MonitorLeader/getLeader/priorityVariants") {
 	return Void();
 }
 
+TEST_CASE("/fdbclient/MonitorLeader/getLeader/duplicateResolvedAddress") {
+	LeaderInfo leaderA(UID(1, 1));
+	LeaderInfo leaderB(UID(2, 2));
+	NetworkAddress coord0(IPAddress(0x0a000001), 1, true, false);
+	NetworkAddress coord1(IPAddress(0x0a000002), 1, true, false);
+	NetworkAddress coord2(IPAddress(0x0a000003), 1, true, false);
+
+	// Two cluster-file entries resolving to the same coordinator are one vote, not a majority of three.
+	std::vector<Optional<LeaderInfo>> nominees{ leaderA, leaderB, leaderA };
+	std::vector<Optional<NetworkAddress>> duplicated{ coord0, coord1, coord0 };
+	auto duplicatedResult = getLeader(nominees, duplicated);
+	ASSERT(duplicatedResult.present());
+	ASSERT(duplicatedResult.get().first.changeID == leaderA.changeID);
+	ASSERT(!duplicatedResult.get().second);
+
+	// Distinct resolved addresses keep the historical majority rule.
+	std::vector<Optional<NetworkAddress>> distinct{ coord0, coord1, coord2 };
+	auto distinctResult = getLeader(nominees, distinct);
+	ASSERT(distinctResult.present());
+	ASSERT(distinctResult.get().first.changeID == leaderA.changeID);
+	ASSERT(distinctResult.get().second);
+
+	return Void();
+}
+
 // Leader is the process that will be elected by coordinators as the cluster controller
 Future<MonitorLeaderInfo> monitorLeaderOneGeneration(Reference<IClusterConnectionRecord> connRecord,
                                                      Reference<AsyncVar<Value>> outSerializedLeaderInfo,
@@ -689,22 +742,27 @@ Future<MonitorLeaderInfo> monitorLeaderOneGeneration(Reference<IClusterConnectio
 	ClientCoordinators coordinators(info.intermediateConnRecord);
 	AsyncTrigger nomineeChange;
 	std::vector<Optional<LeaderInfo>> nominees;
+	std::vector<Optional<NetworkAddress>> coordinatorAddresses;
 	Future<Void> allActors;
 	Optional<std::pair<LeaderInfo, bool>> leader;
 
 	nominees.resize(coordinators.clientLeaderServers.size());
+	coordinatorAddresses.resize(coordinators.clientLeaderServers.size());
 
 	std::vector<Future<Void>> actors;
 	// Ask all coordinators if the worker is considered as a leader (leader nominee) by the coordinator.
 	actors.reserve(coordinators.clientLeaderServers.size());
 	for (int i = 0; i < coordinators.clientLeaderServers.size(); i++) {
-		actors.push_back(
-		    monitorNominee(coordinators.clusterKey, coordinators.clientLeaderServers[i], &nomineeChange, &nominees[i]));
+		actors.push_back(monitorNominee(coordinators.clusterKey,
+		                                coordinators.clientLeaderServers[i],
+		                                &nomineeChange,
+		                                &nominees[i],
+		                                &coordinatorAddresses[i]));
 	}
 	allActors = waitForAll(actors);
 
 	while (true) {
-		leader = getLeader(nominees);
+		leader = getLeader(nominees, coordinatorAddresses);
 		TraceEvent("MonitorLeaderChange")
 		    .detail("NewLeader", leader.present() ? leader.get().first.changeID : UID(1, 1));
 		if (leader.present()) {
@@ -848,6 +906,7 @@ Future<Void> monitorLeaderAndGetClientInfo(Key clusterKey,
 	std::vector<ClientLeaderRegInterface> clientLeaderServers;
 	AsyncTrigger nomineeChange;
 	std::vector<Optional<LeaderInfo>> nominees;
+	std::vector<Optional<NetworkAddress>> coordinatorAddresses;
 	Future<Void> allActors;
 	Reference<AsyncVar<Optional<ClusterControllerClientInterface>>> knownLeader(
 	    new AsyncVar<Optional<ClusterControllerClientInterface>>{});
@@ -861,18 +920,20 @@ Future<Void> monitorLeaderAndGetClientInfo(Key clusterKey,
 	}
 
 	nominees.resize(clientLeaderServers.size());
+	coordinatorAddresses.resize(clientLeaderServers.size());
 
 	std::vector<Future<Void>> actors;
 	// Ask all coordinators if the worker is considered as a leader (leader nominee) by the coordinator.
 	actors.reserve(clientLeaderServers.size());
 	for (int i = 0; i < clientLeaderServers.size(); i++) {
-		actors.push_back(monitorNominee(clusterKey, clientLeaderServers[i], &nomineeChange, &nominees[i]));
+		actors.push_back(
+		    monitorNominee(clusterKey, clientLeaderServers[i], &nomineeChange, &nominees[i], &coordinatorAddresses[i]));
 	}
 	actors.push_back(getClientInfoFromLeader(knownLeader, clientData));
 	allActors = waitForAll(actors);
 
 	while (true) {
-		Optional<std::pair<LeaderInfo, bool>> leader = getLeader(nominees);
+		Optional<std::pair<LeaderInfo, bool>> leader = getLeader(nominees, coordinatorAddresses);
 		TraceEvent("MonitorLeaderAndGetClientInfoLeaderChange")
 		    .detail("NewLeader", leader.present() ? leader.get().first.changeID : UID(1, 1))
 		    .detail("Key", clusterKey.printable());

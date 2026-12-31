@@ -27,6 +27,7 @@
 #include "fdbrpc/fdbrpc.h"
 
 #include <type_traits>
+#include <utility>
 
 #include "flow/CoroUtils.h"
 
@@ -118,7 +119,10 @@ Future<ErrorOr<REPLY_TYPE(Req)>> tryGetReplyFromHostname(Req request,
 }
 
 template <class Req>
-Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request, Hostname hostname, int token, ExplicitVoid = {}) {
+Future<std::pair<REPLY_TYPE(Req), NetworkAddress>> retryGetReplyAndAddressFromHostname(Req request,
+                                                                                       Hostname hostname,
+                                                                                       int token,
+                                                                                       ExplicitVoid = {}) {
 	// Like tryGetReplyFromHostname, except that request_maybe_delivered results in re-resolving the hostname.
 	// Suitable for use with hostname, where RequestStream is NOT initialized yet.
 	// Not normally useful for endpoints initialized with NetworkAddress.
@@ -141,17 +145,17 @@ Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request, Hostname hostname
 				throw reply.getError();
 			}
 		} else {
-			co_return reply.get();
+			co_return std::make_pair(reply.get(), address);
 		}
 	}
 }
 
 template <class Req>
-Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request,
-                                                  Hostname hostname,
-                                                  int token,
-                                                  TaskPriority taskID,
-                                                  ExplicitVoid = {}) {
+Future<std::pair<REPLY_TYPE(Req), NetworkAddress>> retryGetReplyAndAddressFromHostname(Req request,
+                                                                                       Hostname hostname,
+                                                                                       int token,
+                                                                                       TaskPriority taskID,
+                                                                                       ExplicitVoid = {}) {
 	// Like tryGetReplyFromHostname, except that request_maybe_delivered results in re-resolving the hostname.
 	// Suitable for use with hostname, where RequestStream is NOT initialized yet.
 	// Not normally useful for endpoints initialized with NetworkAddress.
@@ -175,9 +179,27 @@ Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request,
 				throw reply.getError();
 			}
 		} else {
-			co_return reply.get();
+			co_return std::make_pair(reply.get(), address);
 		}
 	}
+}
+
+template <class Req>
+Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request, Hostname hostname, int token, ExplicitVoid = {}) {
+	std::pair<REPLY_TYPE(Req), NetworkAddress> result =
+	    co_await retryGetReplyAndAddressFromHostname(request, hostname, token);
+	co_return result.first;
+}
+
+template <class Req>
+Future<REPLY_TYPE(Req)> retryGetReplyFromHostname(Req request,
+                                                  Hostname hostname,
+                                                  int token,
+                                                  TaskPriority taskID,
+                                                  ExplicitVoid = {}) {
+	std::pair<REPLY_TYPE(Req), NetworkAddress> result =
+	    co_await retryGetReplyAndAddressFromHostname(request, hostname, token, taskID);
+	co_return result.first;
 }
 
 template <class T>

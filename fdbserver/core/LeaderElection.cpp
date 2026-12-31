@@ -25,7 +25,11 @@
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/ProcessClassRecruitment.h"
 #include "fdbclient/MonitorLeader.h"
+#include "fdbrpc/genericactors.h"
 #include "flow/CoroUtils.h"
+
+#include <unordered_set>
+#include <utility>
 
 // Keep trying to become a leader by submitting itself to all coordinators.
 // Monitor the health of all coordinators at the same time.
@@ -34,16 +38,21 @@ Future<Void> submitCandidacy(Key key,
                              LeaderInfo myInfo,
                              UID prevChangeID,
                              AsyncTrigger* nomineeChange,
-                             Optional<LeaderInfo>* nominee) {
+                             Optional<LeaderInfo>* nominee,
+                             Optional<NetworkAddress>* address) {
 	while (true) {
 		Optional<LeaderInfo> li;
+		NetworkAddress resolved;
 		if (coord.hostname.present()) {
-			li = co_await retryGetReplyFromHostname(
+			std::pair<Optional<LeaderInfo>, NetworkAddress> reply = co_await retryGetReplyAndAddressFromHostname(
 			    CandidacyRequest(key, myInfo, nominee->present() ? nominee->get().changeID : UID(), prevChangeID),
 			    coord.hostname.get(),
 			    WLTOKEN_LEADERELECTIONREG_CANDIDACY,
 			    TaskPriority::CoordinationReply);
+			li = reply.first;
+			resolved = reply.second;
 		} else {
+			resolved = coord.candidacy.getEndpoint().getPrimaryAddress();
 			li = co_await retryBrokenPromise(
 			    coord.candidacy,
 			    CandidacyRequest(key, myInfo, nominee->present() ? nominee->get().changeID : UID(), prevChangeID),
@@ -52,7 +61,10 @@ Future<Void> submitCandidacy(Key key,
 
 		co_await Future<Void>(Void()); // Make sure we weren't cancelled
 
-		if (li != *nominee) {
+		bool addressChanged = !address->present() || address->get() != resolved;
+		*address = resolved;
+
+		if (li != *nominee || addressChanged) {
 			*nominee = li;
 			nomineeChange->trigger();
 
@@ -87,21 +99,48 @@ Future<Void> buggifyDelayedAsyncVar(Reference<AsyncVar<T>>& var) {
 
 namespace {
 
+Future<std::pair<Void, NetworkAddress>> forwardToCoordinator(LeaderElectionRegInterface coord, ForwardRequest req) {
+	if (coord.hostname.present()) {
+		std::pair<Void, NetworkAddress> reply =
+		    co_await retryGetReplyAndAddressFromHostname(req, coord.hostname.get(), WLTOKEN_LEADERELECTIONREG_FORWARD);
+		co_return reply;
+	}
+	co_await retryBrokenPromise(coord.forward, req);
+	co_return std::make_pair(Void(), coord.forward.getEndpoint().getPrimaryAddress());
+}
+
+Future<Void> waitForUniqueForwardQuorum(std::vector<Future<std::pair<Void, NetworkAddress>>>& replies, int required) {
+	while (true) {
+		std::unordered_set<NetworkAddress> unique;
+		std::vector<Future<Void>> pending;
+		for (auto& reply : replies) {
+			if (reply.isReady()) {
+				if (!reply.isError()) {
+					unique.insert(reply.get().second);
+				}
+			} else {
+				pending.push_back(ready(reply));
+			}
+		}
+		if ((int)unique.size() >= required) {
+			co_return;
+		}
+		if (pending.empty()) {
+			co_await Future<Void>(Never());
+		}
+		co_await waitForAny(pending);
+	}
+}
+
 Future<Void> changeLeaderCoordinatorsImpl(ServerCoordinators coordinators, Value forwardingInfo) {
-	std::vector<Future<Void>> forwardRequests;
+	std::vector<Future<std::pair<Void, NetworkAddress>>> forwardRequests;
 	forwardRequests.reserve(coordinators.leaderElectionServers.size());
 	for (int i = 0; i < coordinators.leaderElectionServers.size(); i++) {
-		if (coordinators.leaderElectionServers[i].hostname.present()) {
-			forwardRequests.push_back(retryGetReplyFromHostname(ForwardRequest(coordinators.clusterKey, forwardingInfo),
-			                                                    coordinators.leaderElectionServers[i].hostname.get(),
-			                                                    WLTOKEN_LEADERELECTIONREG_FORWARD));
-		} else {
-			forwardRequests.push_back(retryBrokenPromise(coordinators.leaderElectionServers[i].forward,
-			                                             ForwardRequest(coordinators.clusterKey, forwardingInfo)));
-		}
+		forwardRequests.push_back(forwardToCoordinator(coordinators.leaderElectionServers[i],
+		                                               ForwardRequest(coordinators.clusterKey, forwardingInfo)));
 	}
 	int quorum_size = forwardRequests.size() / 2 + 1;
-	co_await quorum(forwardRequests, quorum_size);
+	co_await waitForUniqueForwardQuorum(forwardRequests, quorum_size);
 }
 
 } // namespace
@@ -117,6 +156,7 @@ Future<Void> tryBecomeLeaderInternal(ServerCoordinators coordinators,
                                      Reference<AsyncVar<ClusterControllerPriorityInfo>> asyncPriorityInfo) {
 	AsyncTrigger nomineeChange;
 	std::vector<Optional<LeaderInfo>> nominees;
+	std::vector<Optional<NetworkAddress>> coordinatorAddresses;
 	LeaderInfo myInfo;
 	Future<Void> candidacies;
 	bool iAmLeader{ false };
@@ -147,6 +187,7 @@ Future<Void> tryBecomeLeaderInternal(ServerCoordinators coordinators,
 	}
 
 	nominees.resize(coordinators.leaderElectionServers.size());
+	coordinatorAddresses.resize(coordinators.leaderElectionServers.size());
 
 	myInfo.serializedInfo = proposedSerializedInterface;
 	// Keeps a leader learned during the candidacy delay; the election below replaces it if the leader changes.
@@ -172,12 +213,13 @@ Future<Void> tryBecomeLeaderInternal(ServerCoordinators coordinators,
 			                               myInfo,
 			                               prevChangeID,
 			                               &nomineeChange,
-			                               &nominees[i]));
+			                               &nominees[i],
+			                               &coordinatorAddresses[i]));
 		}
 		candidacies = waitForAll(cand);
 
 		while (true) {
-			Optional<std::pair<LeaderInfo, bool>> leader = getLeader(nominees);
+			Optional<std::pair<LeaderInfo, bool>> leader = getLeader(nominees, coordinatorAddresses);
 			if (leader.present() && leader.get().first.forward) {
 				// These coordinators are forwarded to another set.  But before we change our own cluster file, we need
 				// to make sure that a majority of coordinators know that. SOMEDAY: Wait briefly to see if other
@@ -265,48 +307,80 @@ Future<Void> tryBecomeLeaderInternal(ServerCoordinators coordinators,
 			    .detail("NewChangeID", myInfo.changeID);
 		}
 
-		std::vector<Future<Void>> true_heartbeats;
-		std::vector<Future<Void>> false_heartbeats;
+		std::vector<Future<std::pair<LeaderHeartbeatReply, NetworkAddress>>> heartbeats;
 		for (int i = 0; i < coordinators.leaderElectionServers.size(); i++) {
-			Future<LeaderHeartbeatReply> hb;
 			if (coordinators.leaderElectionServers[i].hostname.present()) {
-				hb = retryGetReplyFromHostname(LeaderHeartbeatRequest(coordinators.clusterKey, myInfo, prevChangeID),
-				                               coordinators.leaderElectionServers[i].hostname.get(),
-				                               WLTOKEN_LEADERELECTIONREG_LEADERHEARTBEAT,
-				                               TaskPriority::CoordinationReply);
+				heartbeats.push_back(retryGetReplyAndAddressFromHostname(
+				    LeaderHeartbeatRequest(coordinators.clusterKey, myInfo, prevChangeID),
+				    coordinators.leaderElectionServers[i].hostname.get(),
+				    WLTOKEN_LEADERELECTIONREG_LEADERHEARTBEAT,
+				    TaskPriority::CoordinationReply));
 			} else {
-				hb = retryBrokenPromise(coordinators.leaderElectionServers[i].leaderHeartbeat,
-				                        LeaderHeartbeatRequest(coordinators.clusterKey, myInfo, prevChangeID),
-				                        TaskPriority::CoordinationReply);
+				heartbeats.push_back(map(
+				    retryBrokenPromise(coordinators.leaderElectionServers[i].leaderHeartbeat,
+				                       LeaderHeartbeatRequest(coordinators.clusterKey, myInfo, prevChangeID),
+				                       TaskPriority::CoordinationReply),
+				    [address = coordinators.leaderElectionServers[i].leaderHeartbeat.getEndpoint().getPrimaryAddress()](
+				        LeaderHeartbeatReply const& reply) { return std::make_pair(reply, address); }));
 			}
-			true_heartbeats.push_back(onEqual(hb, LeaderHeartbeatReply{ true }));
-			false_heartbeats.push_back(onEqual(hb, LeaderHeartbeatReply{ false }));
 		}
 
 		Future<Void> rate = delay(SERVER_KNOBS->HEARTBEAT_FREQUENCY, TaskPriority::CoordinationReply) ||
 		                    asyncPriorityInfo->onChange(); // SOMEDAY: Move to server side?
 
 		{
-			Future<Void> trueHeartbeatQuorum = quorum(true_heartbeats, true_heartbeats.size() / 2 + 1);
-			Future<Void> falseHeartbeatQuorum = quorum(false_heartbeats, false_heartbeats.size() / 2 + 1);
+			int majority = heartbeats.size() / 2 + 1;
 			Future<Void> pollingTimeout = delay(SERVER_KNOBS->POLLING_FREQUENCY);
 			Future<Void> priorityInfoChanged = asyncPriorityInfo->onChange();
-			auto res = co_await race(trueHeartbeatQuorum, falseHeartbeatQuorum, pollingTimeout, priorityInfoChanged);
-			if (res.index() == 0) {
+			int outcome = -1;
+			while (outcome < 0) {
+				std::unordered_set<NetworkAddress> trueAddresses;
+				std::unordered_set<NetworkAddress> falseAddresses;
+				std::vector<Future<Void>> pending;
+				for (auto& hb : heartbeats) {
+					if (hb.isReady()) {
+						if (!hb.isError()) {
+							if (hb.get().first.value) {
+								trueAddresses.insert(hb.get().second);
+							} else {
+								falseAddresses.insert(hb.get().second);
+							}
+						}
+					} else {
+						pending.push_back(ready(hb));
+					}
+				}
+				if ((int)trueAddresses.size() >= majority) {
+					outcome = 0;
+					break;
+				}
+				if ((int)falseAddresses.size() >= majority) {
+					outcome = 1;
+					break;
+				}
+				if (pending.empty()) {
+					pending.push_back(Never());
+				}
+				auto res = co_await race(waitForAny(pending), pollingTimeout, priorityInfoChanged);
+				if (res.index() == 1) {
+					outcome = 2;
+				} else if (res.index() == 2) {
+					outcome = 3;
+				}
+			}
+			if (outcome == 0) {
 				// TraceEvent("StillLeader", myInfo.changeID);
-			} else if (res.index() == 1) {
+			} else if (outcome == 1) {
 				TraceEvent("ReplacedAsLeader", myInfo.changeID).log();
 				break;
-			} else if (res.index() == 2) {
+			} else if (outcome == 2) {
 				for (int i = 0; i < coordinators.leaderElectionServers.size(); ++i) {
-					if (true_heartbeats[i].isReady()) {
+					if (heartbeats[i].isReady() && !heartbeats[i].isError() && heartbeats[i].get().first.value) {
 						TraceEvent("LeaderTrueHeartbeat", myInfo.changeID)
-						    .detail("Coordinator",
-						            coordinators.leaderElectionServers[i].candidacy.getEndpoint().getPrimaryAddress());
-					} else if (false_heartbeats[i].isReady()) {
+						    .detail("Coordinator", heartbeats[i].get().second);
+					} else if (heartbeats[i].isReady() && !heartbeats[i].isError()) {
 						TraceEvent("LeaderFalseHeartbeat", myInfo.changeID)
-						    .detail("Coordinator",
-						            coordinators.leaderElectionServers[i].candidacy.getEndpoint().getPrimaryAddress());
+						    .detail("Coordinator", heartbeats[i].get().second);
 					} else {
 						TraceEvent("LeaderNoHeartbeat", myInfo.changeID)
 						    .detail("Coordinator",
@@ -315,7 +389,7 @@ Future<Void> tryBecomeLeaderInternal(ServerCoordinators coordinators,
 				}
 				TraceEvent("ReleasingLeadership", myInfo.changeID).log();
 				break;
-			} else if (res.index() != 3) {
+			} else if (outcome != 3) {
 				UNREACHABLE();
 			}
 		}

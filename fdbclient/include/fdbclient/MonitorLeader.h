@@ -62,7 +62,11 @@ struct MonitorLeaderInfo {
 	  : hasConnected(false), intermediateConnRecord(intermediateConnRecord) {}
 };
 
-Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<LeaderInfo>>& nominees);
+// If coordinatorAddresses is non-empty, nominees that share a resolved address count as one coordinator.
+// Majority is still computed against the configured coordinator count, so duplicate resolution cannot
+// manufacture a majority.
+Optional<std::pair<LeaderInfo, bool>> getLeader(const std::vector<Optional<LeaderInfo>>& nominees,
+                                                const std::vector<Optional<NetworkAddress>>& coordinatorAddresses = {});
 
 // This is one place where the leader election algorithm is run. The coodinator contacts all coodinators to collect
 // nominees, the nominee with the most nomination is the leader. This function also monitors the change of the leader.

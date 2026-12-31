@@ -1290,7 +1290,7 @@ bool checkOnlyEndpointFailed(const Database& cx, const Endpoint& endpoint) {
 template <class F>
 Future<KeyRangeLocationInfo> getKeyLocation(Database const& cx,
                                             Key const& key,
-                                            F StorageServerInterface::* member,
+                                            F StorageServerInterface::*member,
                                             SpanContext spanContext,
                                             Optional<UID> debugID,
                                             UseProvisionalProxies useProvisionalProxies,
@@ -1322,7 +1322,7 @@ Future<KeyRangeLocationInfo> getKeyLocation(Database const& cx,
 template <class F>
 Future<KeyRangeLocationInfo> getKeyLocation(Reference<TransactionState> trState,
                                             Key const& key,
-                                            F StorageServerInterface::* member,
+                                            F StorageServerInterface::*member,
                                             Reverse isBackward) {
 	return getKeyLocation(trState->cx,
 	                      key,
@@ -1442,7 +1442,7 @@ AsyncResult<std::vector<KeyRangeLocationInfo>> getKeyRangeLocations(Database con
                                                                     KeyRange const& keys,
                                                                     int limit,
                                                                     Reverse reverse,
-                                                                    F StorageServerInterface::* member,
+                                                                    F StorageServerInterface::*member,
                                                                     SpanContext const& spanContext,
                                                                     Optional<UID> const& debugID,
                                                                     UseProvisionalProxies useProvisionalProxies,
@@ -1485,7 +1485,7 @@ AsyncResult<std::vector<KeyRangeLocationInfo>> getKeyRangeLocations(Reference<Tr
                                                                     KeyRange const& keys,
                                                                     int limit,
                                                                     Reverse reverse,
-                                                                    F StorageServerInterface::* member) {
+                                                                    F StorageServerInterface::*member) {
 	return getKeyRangeLocations(trState->cx,
 	                            keys,
 	                            limit,
@@ -2296,7 +2296,7 @@ void transformRangeLimits(GetRangeLimits limits, Reverse reverse, GetKeyValuesFa
 }
 
 template <class GetKeyValuesFamilyRequest>
-PublicRequestStream<GetKeyValuesFamilyRequest> StorageServerInterface::* getRangeRequestStream() {
+PublicRequestStream<GetKeyValuesFamilyRequest> StorageServerInterface::*getRangeRequestStream() {
 	if constexpr (std::is_same<GetKeyValuesFamilyRequest, GetKeyValuesRequest>::value) {
 		return &StorageServerInterface::getKeyValues;
 	} else if (std::is_same<GetKeyValuesFamilyRequest, GetMappedKeyValuesRequest>::value) {
@@ -7273,6 +7273,26 @@ Future<bool> checkSafeExclusions(Database cx, std::vector<AddressExclusion> excl
 	// Wait for quorum so we don't dismiss live coordinators as unreachable by acting too fast
 	auto res = co_await race(smartQuorum(leaderServers, leaderServers.size() / 2 + 1, 1.0), delay(3.0));
 	if (res.index() == 1) {
+		TraceEvent("ExclusionSafetyCheckNoCoordinatorQuorum").log();
+		co_return false;
+	}
+	std::unordered_set<NetworkAddress> reachableCoordinators;
+	for (int i = 0; i < leaderServers.size(); ++i) {
+		if (!leaderServers[i].isReady() || leaderServers[i].isError()) {
+			continue;
+		}
+		if (coordinatorList.clientLeaderServers[i].hostname.present()) {
+			Optional<NetworkAddress> resolved =
+			    co_await coordinatorList.clientLeaderServers[i].hostname.get().resolve();
+			if (resolved.present()) {
+				reachableCoordinators.insert(resolved.get());
+			}
+		} else {
+			reachableCoordinators.insert(
+			    coordinatorList.clientLeaderServers[i].getLeader.getEndpoint().getPrimaryAddress());
+		}
+	}
+	if ((int)reachableCoordinators.size() < (int)leaderServers.size() / 2 + 1) {
 		TraceEvent("ExclusionSafetyCheckNoCoordinatorQuorum").log();
 		co_return false;
 	}

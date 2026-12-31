@@ -31,6 +31,7 @@
 #include "fdbrpc/genericactors.h"
 #include "flow/CoroUtils.h"
 #include <cstdint>
+#include <set>
 
 json_spirit::mValue readJSONStrictly(const std::string& s) {
 	json_spirit::mValue val;
@@ -332,8 +333,22 @@ AsyncResult<Optional<StatusObject>> clientCoordinatorsStatusFetcher(Reference<IC
 		           smartQuorum(coordProtocols, coordProtocols.size() / 2 + 1, 1.5)) ||
 		          delay(std::min(2.0, std::max(0.0, statusDeadline - now()))));
 
+		std::set<NetworkAddress> reachableCoordinators;
+		for (int i = 0; i < leaderServers.size(); i++) {
+			if (!leaderServers[i].isReady() || leaderServers[i].isError()) {
+				continue;
+			}
+			if (coord.clientLeaderServers[i].hostname.present()) {
+				Optional<NetworkAddress> resolved = co_await coord.clientLeaderServers[i].hostname.get().resolve();
+				if (resolved.present()) {
+					reachableCoordinators.insert(resolved.get());
+				}
+			} else {
+				reachableCoordinators.insert(coord.clientLeaderServers[i].getLeader.getEndpoint().getPrimaryAddress());
+			}
+		}
 		statusObj["quorum_reachable"] = *quorum_reachable =
-		    quorum(leaderServers, leaderServers.size() / 2 + 1).isReady();
+		    (int)reachableCoordinators.size() >= (int)leaderServers.size() / 2 + 1;
 
 		StatusArray coordsStatus;
 		int coordinatorsUnavailable = 0;

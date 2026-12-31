@@ -23,50 +23,86 @@
 #include "fdbserver/core/CoordinatedState.h"
 #include "fdbserver/core/CoordinationInterface.h"
 #include "fdbserver/core/Knobs.h"
+#include "fdbrpc/genericactors.h"
 #include "flow/ActorCollection.h"
 #include "fdbserver/core/LeaderElection.h"
 #include "flow/CoroUtils.h"
 
-Future<GenerationRegReadReply> waitAndSendRead(GenerationRegInterface stateServer, GenerationRegReadRequest req) {
-	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
-		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
+#include <unordered_set>
+#include <utility>
+
+namespace {
+
+struct AddressedReadReply {
 	GenerationRegReadReply reply;
-	if (stateServer.hostname.present()) {
-		reply = co_await retryGetReplyFromHostname(req, stateServer.hostname.get(), WLTOKEN_GENERATIONREG_READ);
-	} else {
-		reply = co_await retryBrokenPromise(stateServer.read, req);
-	}
-	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
-		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
-	co_return reply;
-}
+	NetworkAddress address;
+};
 
-Future<UniqueGeneration> waitAndSendWrite(GenerationRegInterface stateServer, GenerationRegWriteRequest req) {
-	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
-		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
+struct AddressedWriteReply {
 	UniqueGeneration reply;
+	NetworkAddress address;
+};
+
+} // namespace
+
+Future<AddressedReadReply> waitAndSendRead(GenerationRegInterface stateServer, GenerationRegReadRequest req) {
+	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
+		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
+	AddressedReadReply reply;
 	if (stateServer.hostname.present()) {
-		reply = co_await retryGetReplyFromHostname(req, stateServer.hostname.get(), WLTOKEN_GENERATIONREG_WRITE);
+		std::pair<GenerationRegReadReply, NetworkAddress> addressed =
+		    co_await retryGetReplyAndAddressFromHostname(req, stateServer.hostname.get(), WLTOKEN_GENERATIONREG_READ);
+		reply.reply = addressed.first;
+		reply.address = addressed.second;
 	} else {
-		reply = co_await retryBrokenPromise(stateServer.write, req);
+		reply.address = stateServer.read.getEndpoint().getPrimaryAddress();
+		reply.reply = co_await retryBrokenPromise(stateServer.read, req);
 	}
 	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
 		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
 	co_return reply;
 }
 
-Future<GenerationRegReadReply> emptyToNever(Future<GenerationRegReadReply> f) {
-	GenerationRegReadReply r = co_await f;
-	if (r.gen.generation == 0)
-		co_await Future<Void>(Never());
-	co_return r;
+Future<AddressedWriteReply> waitAndSendWrite(GenerationRegInterface stateServer, GenerationRegWriteRequest req) {
+	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
+		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
+	AddressedWriteReply reply;
+	if (stateServer.hostname.present()) {
+		std::pair<UniqueGeneration, NetworkAddress> addressed =
+		    co_await retryGetReplyAndAddressFromHostname(req, stateServer.hostname.get(), WLTOKEN_GENERATIONREG_WRITE);
+		reply.reply = addressed.first;
+		reply.address = addressed.second;
+	} else {
+		reply.address = stateServer.write.getEndpoint().getPrimaryAddress();
+		reply.reply = co_await retryBrokenPromise(stateServer.write, req);
+	}
+	if (SERVER_KNOBS->BUGGIFY_ALL_COORDINATION || buggify())
+		co_await delay(SERVER_KNOBS->BUGGIFIED_EVENTUAL_CONSISTENCY * deterministicRandom()->random01());
+	co_return reply;
 }
 
-Future<GenerationRegReadReply> nonemptyToNever(Future<GenerationRegReadReply> f) {
-	GenerationRegReadReply r = co_await f;
-	if (r.gen.generation != 0)
-		co_await Future<Void>(Never());
-	co_return r;
+template <class T, class Pred>
+Future<Void> waitForUniqueAddressQuorum(std::vector<Future<T>>& replies, int required, Pred pred) {
+	while (true) {
+		std::unordered_set<NetworkAddress> unique;
+		std::vector<Future<Void>> pending;
+		for (auto& reply : replies) {
+			if (reply.isReady()) {
+				if (!reply.isError() && pred(reply.get())) {
+					unique.insert(reply.get().address);
+				}
+			} else {
+				pending.push_back(ready(reply));
+			}
+		}
+		if ((int)unique.size() >= required) {
+			co_return;
+		}
+		if (pending.empty()) {
+			co_await Future<Void>(Never());
+		}
+		co_await waitForAny(pending);
+	}
 }
 
 struct CoordinatedStateImpl {
@@ -153,61 +189,64 @@ struct CoordinatedStateImpl {
 
 	Future<GenerationRegReadReply> replicatedRead(GenerationRegReadRequest req) {
 		std::vector<GenerationRegInterface>& replicas = coordinators.stateServers;
-		std::vector<Future<GenerationRegReadReply>> rep_empty_reply;
-		std::vector<Future<GenerationRegReadReply>> rep_reply;
+		std::vector<Future<AddressedReadReply>> replies;
 		for (int i = 0; i < replicas.size(); i++) {
-			Future<GenerationRegReadReply> reply =
-			    waitAndSendRead(replicas[i], GenerationRegReadRequest(req.key, req.gen));
-			rep_empty_reply.push_back(nonemptyToNever(reply));
-			rep_reply.push_back(emptyToNever(reply));
+			Future<AddressedReadReply> reply = waitAndSendRead(replicas[i], GenerationRegReadRequest(req.key, req.gen));
+			replies.push_back(reply);
 			ac.add(success(reply));
 		}
 
-		Future<Void> majorityEmpty =
-		    quorum(rep_empty_reply,
-		           (replicas.size() + 1) / 2); // enough empty to ensure we cannot achieve a majority non-empty
-		co_await (quorum(rep_reply, replicas.size() / 2 + 1) || majorityEmpty);
+		int majority = replicas.size() / 2 + 1;
+		int majorityEmpty = (replicas.size() + 1) / 2; // enough empty to ensure we cannot achieve a majority non-empty
+		Future<Void> nonemptyQuorum = waitForUniqueAddressQuorum(
+		    replies, majority, [](AddressedReadReply const& r) { return r.reply.gen.generation != 0; });
+		Future<Void> emptyQuorum = waitForUniqueAddressQuorum(
+		    replies, majorityEmpty, [](AddressedReadReply const& r) { return r.reply.gen.generation == 0; });
+		co_await (nonemptyQuorum || emptyQuorum);
 
-		if (majorityEmpty.isReady()) {
+		if (emptyQuorum.isReady()) {
 			int best = -1;
-			for (int i = 0; i < rep_empty_reply.size(); i++) {
-				if (rep_empty_reply[i].isReady() && !rep_empty_reply[i].isError()) {
-					if (best < 0 || rep_empty_reply[i].get().rgen > rep_empty_reply[best].get().rgen)
+			for (int i = 0; i < replies.size(); i++) {
+				if (replies[i].isReady() && !replies[i].isError() && replies[i].get().reply.gen.generation == 0) {
+					if (best < 0 || replies[i].get().reply.rgen > replies[best].get().reply.rgen)
 						best = i;
 				}
 			}
 			ASSERT(best >= 0);
-			co_return rep_empty_reply[best].get();
+			co_return replies[best].get().reply;
 		} else {
 			int best = -1;
-			for (int i = 0; i < rep_reply.size(); i++) {
-				if (rep_reply[i].isReady() && !rep_reply[i].isError()) {
-					if (best < 0 || rep_reply[i].get().gen > rep_reply[best].get().gen ||
-					    (rep_reply[i].get().gen == rep_reply[best].get().gen &&
-					     rep_reply[i].get().rgen > rep_reply[best].get().rgen))
+			for (int i = 0; i < replies.size(); i++) {
+				if (replies[i].isReady() && !replies[i].isError() && replies[i].get().reply.gen.generation != 0) {
+					if (best < 0 || replies[i].get().reply.gen > replies[best].get().reply.gen ||
+					    (replies[i].get().reply.gen == replies[best].get().reply.gen &&
+					     replies[i].get().reply.rgen > replies[best].get().reply.rgen))
 						best = i;
 				}
 			}
 			ASSERT(best >= 0);
-			co_return rep_reply[best].get();
+			co_return replies[best].get().reply;
 		}
 	}
 
 	Future<UniqueGeneration> replicatedWrite(GenerationRegWriteRequest req) {
 		std::vector<GenerationRegInterface>& replicas = coordinators.stateServers;
-		std::vector<Future<UniqueGeneration>> wrep_reply;
+		std::vector<Future<AddressedWriteReply>> wrep_reply;
 		for (int i = 0; i < replicas.size(); i++) {
-			Future<UniqueGeneration> reply = waitAndSendWrite(replicas[i], GenerationRegWriteRequest(req.kv, req.gen));
+			Future<AddressedWriteReply> reply =
+			    waitAndSendWrite(replicas[i], GenerationRegWriteRequest(req.kv, req.gen));
 			wrep_reply.push_back(reply);
 			ac.add(success(reply));
 		}
 
-		co_await quorum(wrep_reply, initial ? replicas.size() : replicas.size() / 2 + 1);
+		co_await waitForUniqueAddressQuorum(wrep_reply,
+		                                    initial ? (int)replicas.size() : (int)replicas.size() / 2 + 1,
+		                                    [](AddressedWriteReply const&) { return true; });
 
 		UniqueGeneration maxGen;
 		for (int i = 0; i < wrep_reply.size(); i++)
-			if (wrep_reply[i].isReady())
-				maxGen = std::max(maxGen, wrep_reply[i].get());
+			if (wrep_reply[i].isReady() && !wrep_reply[i].isError())
+				maxGen = std::max(maxGen, wrep_reply[i].get().reply);
 		co_return maxGen;
 	}
 };
