@@ -1,0 +1,7 @@
+[[test]]
+testTitle = 'ClearRewriteRangeRead'
+
+    [[test.workload]]
+    testName = 'ClearRewriteRangeRead'
+    nodeCount = 200
+    rounds = 5

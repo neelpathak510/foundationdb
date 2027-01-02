@@ -23,6 +23,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <type_traits>
 #include <unordered_map>
@@ -3181,6 +3182,41 @@ Future<GetValueReqAndResultRef> quickGetValue(StorageServer* data,
 	}
 }
 
+// True when unconsumed versioned sets are exactly the keys in [readBegin, readEnd).
+// After a clear is split around rewritten keys, each set is typically followed by a
+// clear starting at keyAfter(set), so the disk range for that round holds only that
+// key and the engine read can be skipped.
+static bool versionedCacheDeterminesDiskRange(VectorRef<KeyValueRef> const& resultCache,
+                                              int pos,
+                                              KeyRef readBegin,
+                                              KeyRef readEnd,
+                                              bool forward,
+                                              Arena& arena) {
+	if (pos >= resultCache.size() || readBegin >= readEnd) {
+		return false;
+	}
+	if (forward) {
+		if (resultCache[pos].key != readBegin || keyAfter(resultCache.end()[-1].key, arena) != readEnd) {
+			return false;
+		}
+		for (int i = pos; i + 1 < resultCache.size(); ++i) {
+			if (keyAfter(resultCache[i].key, arena) != resultCache[i + 1].key) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (resultCache.end()[-1].key != readBegin || keyAfter(resultCache[pos].key, arena) != readEnd) {
+		return false;
+	}
+	for (int i = pos; i + 1 < resultCache.size(); ++i) {
+		if (keyAfter(resultCache[i + 1].key, arena) != resultCache[i].key) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // If limit>=0, it returns the first rows in the range (sorted ascending), otherwise the last rows (sorted descending).
 // readRange has O(|result|) + O(log |data|) cost
 Future<GetKeyValuesReply> readRange(StorageServer* data,
@@ -3260,12 +3296,17 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 
 			// Read the data on disk up to vCurrent (or the end of the range)
 			readEnd = vCurrent ? std::min(vCurrent.key(), range.end) : range.end;
-			RangeResult atStorageVersion =
-			    co_await data->storage.readRange(KeyRangeRef(readBegin, readEnd), limit, *pLimitBytes, options);
-			logicalSize = atStorageVersion.logicalSize();
-			data->counters.kvScanBytes += logicalSize;
-			resultLogicalSize += logicalSize;
-			data->readRangeBytesLimitHistogram->sample(*pLimitBytes);
+			RangeResult atStorageVersion;
+			if (versionedCacheDeterminesDiskRange(resultCache, pos, readBegin, readEnd, true, result.arena)) {
+				CODE_PROBE(true, "Skipping storage readRange covered by versioned sets");
+			} else {
+				atStorageVersion =
+				    co_await data->storage.readRange(KeyRangeRef(readBegin, readEnd), limit, *pLimitBytes, options);
+				logicalSize = atStorageVersion.logicalSize();
+				data->counters.kvScanBytes += logicalSize;
+				resultLogicalSize += logicalSize;
+				data->readRangeBytesLimitHistogram->sample(*pLimitBytes);
+			}
 
 			ASSERT(atStorageVersion.size() <= limit);
 			if (data->storageVersion() > version) {
@@ -3358,12 +3399,17 @@ Future<GetKeyValuesReply> readRange(StorageServer* data,
 
 			readBegin = vCurrent ? std::max(vCurrent->isClearTo() ? vCurrent->getEndKey() : vCurrent.key(), range.begin)
 			                     : range.begin;
-			RangeResult atStorageVersion =
-			    co_await data->storage.readRange(KeyRangeRef(readBegin, readEnd), limit, *pLimitBytes, options);
-			logicalSize = atStorageVersion.logicalSize();
-			data->counters.kvScanBytes += logicalSize;
-			resultLogicalSize += logicalSize;
-			data->readRangeBytesLimitHistogram->sample(*pLimitBytes);
+			RangeResult atStorageVersion;
+			if (versionedCacheDeterminesDiskRange(resultCache, pos, readBegin, readEnd, false, result.arena)) {
+				CODE_PROBE(true, "Skipping reverse storage readRange covered by versioned sets");
+			} else {
+				atStorageVersion =
+				    co_await data->storage.readRange(KeyRangeRef(readBegin, readEnd), limit, *pLimitBytes, options);
+				logicalSize = atStorageVersion.logicalSize();
+				data->counters.kvScanBytes += logicalSize;
+				resultLogicalSize += logicalSize;
+				data->readRangeBytesLimitHistogram->sample(*pLimitBytes);
+			}
 
 			ASSERT(atStorageVersion.size() <= -limit);
 			if (data->storageVersion() > version) {
@@ -6894,6 +6940,376 @@ void applyMutation(StorageServer* self,
 		self->watches.triggerRange(m.param1, m.param2);
 		++self->counters.pTreeClears;
 	}
+}
+
+// In-memory IKeyValueStore that counts readRange calls. Used by
+// /fdbserver/storageserver/readRangeClearRewrite to observe how often the
+// storage server consults the engine while versioned mutations are in memory.
+class CountingMemoryKVStore final : public IKeyValueStore, NonCopyable {
+public:
+	int readRangeCalls = 0;
+	std::map<Key, Value> data;
+
+	KeyValueStoreType getType() const override { return KeyValueStoreType::MEMORY; }
+
+	void set(KeyValueRef keyValue, const Arena* arena = nullptr) override {
+		data[Key(keyValue.key)] = Value(keyValue.value);
+	}
+
+	void clear(KeyRangeRef range, const Arena* arena = nullptr) override {
+		auto it = data.lower_bound(range.begin);
+		while (it != data.end() && it->first < range.end) {
+			it = data.erase(it);
+		}
+	}
+
+	Future<Void> commit(bool sequential = false) override { return Void(); }
+
+	Future<Optional<Value>> readValue(KeyRef key, Optional<ReadOptions> options = Optional<ReadOptions>()) override {
+		auto it = data.find(Key(key));
+		if (it == data.end()) {
+			return Optional<Value>();
+		}
+		return Optional<Value>(it->second);
+	}
+
+	Future<Optional<Value>> readValuePrefix(KeyRef key,
+	                                        int maxLength,
+	                                        Optional<ReadOptions> options = Optional<ReadOptions>()) override {
+		Optional<Value> v = readValue(key, options).get();
+		if (v.present() && v.get().size() > maxLength) {
+			return Optional<Value>(v.get().substr(0, maxLength));
+		}
+		return v;
+	}
+
+	Future<RangeResult> readRange(KeyRangeRef keys,
+	                              int rowLimit = 1 << 30,
+	                              int byteLimit = 1 << 30,
+	                              Optional<ReadOptions> options = Optional<ReadOptions>()) override {
+		++readRangeCalls;
+		RangeResult result;
+		int limit = rowLimit >= 0 ? rowLimit : -rowLimit;
+		int accumulatedBytes = 0;
+		auto append = [&](KeyRef key, ValueRef value) {
+			int kvBytes = sizeof(KeyValueRef) + key.size() + value.size();
+			if (!result.empty() && accumulatedBytes + kvBytes > byteLimit) {
+				result.more = true;
+				return false;
+			}
+			if (result.size() >= limit) {
+				result.more = true;
+				return false;
+			}
+			result.push_back(result.arena(),
+			                 KeyValueRef(StringRef(result.arena(), key), StringRef(result.arena(), value)));
+			accumulatedBytes += kvBytes;
+			return true;
+		};
+
+		if (rowLimit >= 0) {
+			for (auto it = data.lower_bound(keys.begin); it != data.end() && it->first < keys.end; ++it) {
+				if (!append(it->first, it->second)) {
+					break;
+				}
+			}
+		} else {
+			auto it = data.lower_bound(keys.end);
+			while (it != data.begin()) {
+				--it;
+				if (it->first < keys.begin) {
+					break;
+				}
+				if (!append(it->first, it->second)) {
+					break;
+				}
+			}
+		}
+		return result;
+	}
+
+	StorageBytes getStorageBytes() const override { return StorageBytes(1LL << 30, 1LL << 30, 0, 1LL << 30); }
+
+	Future<Void> getError() const override { return Never(); }
+	Future<Void> onClosed() const override { return closed.getFuture(); }
+	void dispose() override { close(); }
+	void close() override {
+		if (!closed.isSet()) {
+			closed.send(Void());
+		}
+	}
+
+private:
+	Promise<Void> closed;
+};
+
+static Key testKey(Arena& arena, int index) {
+	return Key(KeyRef(arena, format("rr/%04d", index)), arena);
+}
+
+static MutationRef applyTestMutation(StorageServer* ss, Arena& arena, MutationRef m) {
+	MutationRef copy(arena, m);
+	if (copy.type == MutationRef::ClearRange) {
+		UpdateEagerReadInfo eager(false);
+		expandClear(copy, ss->data(), &eager, allKeys.end);
+		copy = MutationRef(arena, copy);
+	}
+	applyMutation(ss, copy, arena, ss->mutableData(), ss->version.get());
+	return copy;
+}
+
+static Future<GetKeyValuesReply> readTestRange(StorageServer* ss,
+                                               Version version,
+                                               KeyRangeRef range,
+                                               int limit,
+                                               int limitBytes) {
+	int bytes = limitBytes;
+	GetKeyValuesReply result =
+	    co_await readRange(ss, version, range, limit, &bytes, SpanContext(), Optional<ReadOptions>());
+	co_return result;
+}
+
+static void assertRangeEquals(GetKeyValuesReply const& result, std::vector<std::pair<Key, Value>> const& expected) {
+	ASSERT_EQ(result.data.size(), expected.size());
+	for (int i = 0; i < expected.size(); ++i) {
+		ASSERT(result.data[i].key == expected[i].first);
+		ASSERT(result.data[i].value == expected[i].second);
+	}
+}
+
+TEST_CASE("/fdbserver/storageserver/readRangeClearRewrite") {
+	CountingMemoryKVStore store;
+	auto db = makeReference<AsyncVar<ServerDBInfo>>();
+	StorageServerInterface ssi;
+	StorageServer ss(&store, db, ssi);
+	ss.setInitialVersion(1);
+
+	Arena arena;
+	const int n = 40;
+	Key rangeBegin = testKey(arena, 0);
+	Key rangeEnd = testKey(arena, n);
+	std::vector<std::pair<Key, Value>> rewritten;
+	rewritten.reserve(n);
+
+	// Durable snapshot: old values on disk.
+	for (int i = 0; i < n; ++i) {
+		Key k = testKey(arena, i);
+		store.set(KeyValueRef(k, "old"_sr));
+	}
+
+	// Clear the range and rewrite every key at a newer version, matching the
+	// reload-under-the-same-keys pattern from issue 15047.
+	ss.mutableData().createNewVersion(2);
+	ss.version = 2;
+	applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, rangeBegin, rangeEnd));
+	for (int i = 0; i < n; ++i) {
+		Key k = testKey(arena, i);
+		Value v = Value(ValueRef(arena, format("new/%04d", i)), arena);
+		applyTestMutation(&ss, arena, MutationRef(MutationRef::SetValue, k, v));
+		rewritten.push_back({ k, v });
+	}
+
+	int scansBefore = store.readRangeCalls;
+	GetKeyValuesReply forward = co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), n + 10, 1 << 20);
+	int forwardScans = store.readRangeCalls - scansBefore;
+	assertRangeEquals(forward, rewritten);
+	TraceEvent("ReadRangeClearRewriteForward").detail("StorageReads", forwardScans).detail("Rows", n);
+
+	scansBefore = store.readRangeCalls;
+	GetKeyValuesReply reverse = co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), -(n + 10), 1 << 20);
+	int reverseScans = store.readRangeCalls - scansBefore;
+	std::vector<std::pair<Key, Value>> rewrittenReverse(rewritten.rbegin(), rewritten.rend());
+	assertRangeEquals(reverse, rewrittenReverse);
+	TraceEvent("ReadRangeClearRewriteReverse").detail("StorageReads", reverseScans).detail("Rows", n);
+
+	// Row and byte limits, both directions.
+	GetKeyValuesReply limited = co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), 5, 1 << 20);
+	ASSERT_EQ(limited.data.size(), 5);
+	ASSERT(limited.more);
+	for (int i = 0; i < 5; ++i) {
+		ASSERT(limited.data[i].key == rewritten[i].first);
+		ASSERT(limited.data[i].value == rewritten[i].second);
+	}
+
+	GetKeyValuesReply reverseLimited = co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), -5, 1 << 20);
+	ASSERT_EQ(reverseLimited.data.size(), 5);
+	ASSERT(reverseLimited.more);
+	for (int i = 0; i < 5; ++i) {
+		ASSERT(reverseLimited.data[i].key == rewrittenReverse[i].first);
+		ASSERT(reverseLimited.data[i].value == rewrittenReverse[i].second);
+	}
+
+	int oneRowBytes = sizeof(KeyValueRef) + rewritten[0].first.size() + rewritten[0].second.size();
+	GetKeyValuesReply byteLimited =
+	    co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), n + 10, oneRowBytes + 1);
+	ASSERT_GE(byteLimited.data.size(), 1);
+	ASSERT(byteLimited.data[0].key == rewritten[0].first);
+
+	// Partial rewrite: even keys rewritten, odd keys stay cleared.
+	ss.mutableData().createNewVersion(3);
+	ss.version = 3;
+	applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, rangeBegin, rangeEnd));
+	std::vector<std::pair<Key, Value>> evenOnly;
+	for (int i = 0; i < n; i += 2) {
+		Key k = testKey(arena, i);
+		Value v = Value(ValueRef(arena, format("even/%04d", i)), arena);
+		applyTestMutation(&ss, arena, MutationRef(MutationRef::SetValue, k, v));
+		evenOnly.push_back({ k, v });
+	}
+	GetKeyValuesReply partial = co_await readTestRange(&ss, 3, KeyRangeRef(rangeBegin, rangeEnd), n + 10, 1 << 20);
+	assertRangeEquals(partial, evenOnly);
+	GetKeyValuesReply partialReverse =
+	    co_await readTestRange(&ss, 3, KeyRangeRef(rangeBegin, rangeEnd), -(n + 10), 1 << 20);
+	std::vector<std::pair<Key, Value>> evenOnlyReverse(evenOnly.rbegin(), evenOnly.rend());
+	assertRangeEquals(partialReverse, evenOnlyReverse);
+
+	// Overwrite without a preceding clear still returns the newer values, and
+	// disk-only keys outside the rewritten prefix remain visible.
+	ss.mutableData().createNewVersion(4);
+	ss.version = 4;
+	Key extra = Key("rr/extra"_sr, arena);
+	store.set(KeyValueRef(extra, "disk"_sr));
+	applyTestMutation(&ss, arena, MutationRef(MutationRef::SetValue, rewritten[0].first, "overwrite"_sr));
+	GetKeyValuesReply mixed =
+	    co_await readTestRange(&ss, 4, KeyRangeRef(rangeBegin, Key("rr/extrb"_sr)), n + 10, 1 << 20);
+	ASSERT(!mixed.data.empty());
+	ASSERT(mixed.data[0].key == rewritten[0].first);
+	ASSERT(mixed.data[0].value == "overwrite"_sr);
+	ASSERT(mixed.data.back().key == extra);
+	ASSERT(mixed.data.back().value == "disk"_sr);
+
+	// Older version still sees the fully rewritten snapshot.
+	GetKeyValuesReply atV2 = co_await readTestRange(&ss, 2, KeyRangeRef(rangeBegin, rangeEnd), n + 10, 1 << 20);
+	assertRangeEquals(atV2, rewritten);
+
+	// After a clear+rewrite, engine reads should be O(1) rather than one per key.
+	ASSERT_LE(forwardScans, 2);
+	ASSERT_LE(reverseScans, 2);
+
+	store.close();
+	co_return;
+}
+
+TEST_CASE("/fdbserver/storageserver/readRangeClearRewriteModel") {
+	CountingMemoryKVStore store;
+	auto db = makeReference<AsyncVar<ServerDBInfo>>();
+	StorageServerInterface ssi;
+	StorageServer ss(&store, db, ssi);
+	ss.setInitialVersion(1);
+
+	Arena arena;
+	std::map<Key, Value> model;
+	const int n = 30;
+	for (int i = 0; i < n; ++i) {
+		Key k = testKey(arena, i);
+		Value v = Value(ValueRef(arena, format("init/%04d", i)), arena);
+		store.set(KeyValueRef(k, v));
+		model[k] = v;
+	}
+
+	auto checkAll = [&](Version version) -> Future<Void> {
+		Key begin = testKey(arena, 0);
+		Key end = testKey(arena, n);
+		std::vector<std::pair<Key, Value>> expected;
+		for (auto const& kv : model) {
+			if (kv.first >= begin && kv.first < end) {
+				expected.push_back(kv);
+			}
+		}
+		GetKeyValuesReply forward = co_await readTestRange(&ss, version, KeyRangeRef(begin, end), n + 10, 1 << 20);
+		assertRangeEquals(forward, expected);
+		GetKeyValuesReply reverse = co_await readTestRange(&ss, version, KeyRangeRef(begin, end), -(n + 10), 1 << 20);
+		std::vector<std::pair<Key, Value>> expectedReverse(expected.rbegin(), expected.rend());
+		assertRangeEquals(reverse, expectedReverse);
+
+		int start = deterministicRandom()->randomInt(0, n);
+		int stop = deterministicRandom()->randomInt(start, n + 1);
+		Key subBegin = testKey(arena, start);
+		Key subEnd = testKey(arena, stop);
+		std::vector<std::pair<Key, Value>> subExpected;
+		for (auto const& kv : model) {
+			if (kv.first >= subBegin && kv.first < subEnd) {
+				subExpected.push_back(kv);
+			}
+		}
+		GetKeyValuesReply sub = co_await readTestRange(&ss, version, KeyRangeRef(subBegin, subEnd), n + 10, 1 << 20);
+		assertRangeEquals(sub, subExpected);
+		GetKeyValuesReply subRev =
+		    co_await readTestRange(&ss, version, KeyRangeRef(subBegin, subEnd), -(n + 10), 1 << 20);
+		std::vector<std::pair<Key, Value>> subExpectedRev(subExpected.rbegin(), subExpected.rend());
+		assertRangeEquals(subRev, subExpectedRev);
+		co_return;
+	};
+
+	co_await checkAll(1);
+
+	// Deterministic clear of two disk-only keys.
+	ss.mutableData().createNewVersion(2);
+	ss.version = 2;
+	{
+		MutationRef cleared =
+		    applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, testKey(arena, 21), testKey(arena, 23)));
+		auto it = model.lower_bound(cleared.param1);
+		while (it != model.end() && it->first < cleared.param2) {
+			it = model.erase(it);
+		}
+	}
+	co_await checkAll(2);
+
+	Version version = 2;
+	for (int round = 0; round < 40; ++round) {
+		++version;
+		ss.mutableData().createNewVersion(version);
+		ss.version = version;
+		int op = deterministicRandom()->randomInt(0, 4);
+		if (op == 0) {
+			int i = deterministicRandom()->randomInt(0, n);
+			Key k = testKey(arena, i);
+			Value v = Value(ValueRef(arena, format("set/%d/%04d", round, i)), arena);
+			applyTestMutation(&ss, arena, MutationRef(MutationRef::SetValue, k, v));
+			model[k] = v;
+		} else if (op == 1) {
+			int a = deterministicRandom()->randomInt(0, n);
+			int b = deterministicRandom()->randomInt(a + 1, n + 1);
+			Key begin = testKey(arena, a);
+			Key end = testKey(arena, b);
+			MutationRef cleared = applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, begin, end));
+			auto it = model.lower_bound(cleared.param1);
+			while (it != model.end() && it->first < cleared.param2) {
+				it = model.erase(it);
+			}
+		} else if (op == 2) {
+			int a = deterministicRandom()->randomInt(0, n);
+			int b = deterministicRandom()->randomInt(a + 1, n + 1);
+			Key begin = testKey(arena, a);
+			Key end = testKey(arena, b);
+			MutationRef cleared = applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, begin, end));
+			auto it = model.lower_bound(cleared.param1);
+			while (it != model.end() && it->first < cleared.param2) {
+				it = model.erase(it);
+			}
+			for (int i = a; i < b; ++i) {
+				if (deterministicRandom()->random01() < 0.7) {
+					Key k = testKey(arena, i);
+					Value v = Value(ValueRef(arena, format("rw/%d/%04d", round, i)), arena);
+					applyTestMutation(&ss, arena, MutationRef(MutationRef::SetValue, k, v));
+					model[k] = v;
+				}
+			}
+		} else {
+			int i = deterministicRandom()->randomInt(0, n);
+			Key k = testKey(arena, i);
+			MutationRef cleared = applyTestMutation(&ss, arena, MutationRef(MutationRef::ClearRange, k, keyAfter(k)));
+			auto it = model.lower_bound(cleared.param1);
+			while (it != model.end() && it->first < cleared.param2) {
+				it = model.erase(it);
+			}
+		}
+		co_await checkAll(version);
+	}
+
+	store.close();
+	co_return;
 }
 
 void removeDataRange(StorageServer* ss,
